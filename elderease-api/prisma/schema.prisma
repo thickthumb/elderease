@@ -1,0 +1,224 @@
+// prisma/schema.prisma
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── ENUMS ───────────────────────────────────────────────────────
+
+enum Role {
+  CHILD
+  PARENT
+}
+
+enum RelationshipStatus {
+  PENDING   // Child sent request, awaiting Parent acceptance
+  ACTIVE    // Accepted
+  BLOCKED   // Either party blocked the other
+}
+
+enum MedicationStatus {
+  PENDING   // Within the scheduled window, not yet taken
+  DONE      // Parent marked as taken
+  MISSED    // Grace period elapsed without DONE
+}
+
+enum CheckInStatus {
+  SCHEDULED
+  DELIVERED   // FCM push sent successfully
+  RESPONDED
+  FAILED      // FCM delivery failed
+}
+
+enum CallStatus {
+  INITIATED
+  ONGOING
+  ENDED
+  FAILED
+}
+
+enum RecordingStatus {
+  RECORDING
+  COMPLETED
+  PURGED
+}
+
+// ─── USERS ───────────────────────────────────────────────────────
+
+model User {
+  id            String   @id @default(uuid())
+  phoneNumber   String   @unique
+  role          Role
+  displayName   String
+  avatarUrl     String?
+  fcmToken      String?  // Device push token, updated on login
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  // Relationship edges (many-to-many via RelationshipMember)
+  relationshipsAsChild  RelationshipMember[] @relation("ChildMember")
+  relationshipsAsParent RelationshipMember[] @relation("ParentMember")
+
+  // Authored content
+  audioRecords  AudioRecord[]
+  checkInsScheduled CheckIn[] @relation("CheckInScheduler")
+
+  // Refresh tokens (one user, many devices)
+  refreshTokens RefreshToken[]
+}
+
+// ─── RELATIONSHIPS ────────────────────────────────────────────────
+
+// One Relationship row = one Child↔Parent pair
+// Many-to-many is achieved via multiple RelationshipMember rows
+model Relationship {
+  id        String             @id @default(uuid())
+  status    RelationshipStatus @default(PENDING)
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @updatedAt
+
+  members   RelationshipMember[]
+  medications Medication[]
+  checkIns  CheckIn[]
+  callSessions CallSession[]
+}
+
+model RelationshipMember {
+  id             String       @id @default(uuid())
+  relationshipId String
+  userId         String
+  role           Role         // The role this user plays IN this relationship
+  isPrimary      Boolean      @default(false) // Future: designate primary contact
+
+  relationship   Relationship @relation(fields: [relationshipId], references: [id], onDelete: Cascade)
+  childUser      User         @relation("ChildMember",  fields: [userId], references: [id], onDelete: Cascade)
+  parentUser     User         @relation("ParentMember", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([relationshipId, userId]) // A user can only be in a relationship once
+}
+
+// ─── REFRESH TOKENS ──────────────────────────────────────────────
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  userId    String
+  tokenHash String   @unique // Store bcrypt hash, never raw token
+  deviceId  String?  // Optional: tie to a specific device
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ─── MEDICATIONS ─────────────────────────────────────────────────
+
+model Medication {
+  id             String   @id @default(uuid())
+  relationshipId String
+  createdByUserId String  // Child or Parent who created it
+  name           String
+  dosage         String   // e.g. "500mg"
+  instructions   String?  // e.g. "Take with food"
+  scheduledTime  String   // HH:MM in 24h, e.g. "08:00"
+  gracePeriodMin Int      @default(30) // Minutes before PENDING → MISSED
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  relationship   Relationship @relation(fields: [relationshipId], references: [id], onDelete: Cascade)
+  logs           MedicationLog[]
+}
+
+// One log per scheduled dose instance
+model MedicationLog {
+  id              String          @id @default(uuid())
+  medicationId    String
+  scheduledFor    DateTime        // Exact scheduled datetime for this dose
+  status          MedicationStatus @default(PENDING)
+  markedDoneAt    DateTime?
+  markedDoneByUserId String?      // Parent or Child can mark done
+  missedAlertSentAt DateTime?     // Timestamp of missed alert dispatch
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  medication      Medication      @relation(fields: [medicationId], references: [id], onDelete: Cascade)
+
+  @@unique([medicationId, scheduledFor]) // No duplicate logs per dose window
+}
+
+// ─── AUDIO RECORDS (pre-recorded check-in voice notes) ───────────
+
+model AudioRecord {
+  id              String   @id @default(uuid())
+  uploadedByUserId String
+  s3Key           String   @unique // e.g. "voice-notes/{userId}/{uuid}.m4a"
+  durationSeconds Int?
+  label           String?  // e.g. "Morning welfare check"
+  createdAt       DateTime @default(now())
+
+  uploadedBy      User     @relation(fields: [uploadedByUserId], references: [id])
+  checkIns        CheckIn[]
+}
+
+// ─── CHECK-INS (simulated calls) ─────────────────────────────────
+
+model CheckIn {
+  id              String        @id @default(uuid())
+  relationshipId  String
+  scheduledById   String        // Always a Child
+  audioRecordId   String
+  scheduledFor    DateTime
+  status          CheckInStatus @default(SCHEDULED)
+  deliveredAt     DateTime?
+  parentResponse  String?       // e.g. "FINE" | "NEED_HELP" | "NO_RESPONSE"
+  respondedAt     DateTime?
+  recurrenceRule  String?       // iCal RRULE string for recurring check-ins
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  relationship    Relationship  @relation(fields: [relationshipId], references: [id])
+  scheduledBy     User          @relation("CheckInScheduler", fields: [scheduledById], references: [id])
+  audioRecord     AudioRecord   @relation(fields: [audioRecordId], references: [id])
+}
+
+// ─── CALL SESSIONS (Agora VoIP) ──────────────────────────────────
+
+model CallSession {
+  id              String        @id @default(uuid())
+  relationshipId  String
+  initiatedByUserId String
+  agoraChannelName String       @unique // uuid generated per call
+  status          CallStatus    @default(INITIATED)
+  startedAt       DateTime?
+  endedAt         DateTime?
+  durationSeconds Int?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  relationship    Relationship  @relation(fields: [relationshipId], references: [id])
+  recording       CallRecording?
+}
+
+// ─── CALL RECORDINGS ─────────────────────────────────────────────
+
+model CallRecording {
+  id              String          @id @default(uuid())
+  callSessionId   String          @unique
+  agoraResourceId String?         // From Agora acquire response
+  agoraSid        String?         // From Agora start response
+  s3Key           String?         // Populated via Agora webhook
+  status          RecordingStatus @default(RECORDING)
+  purgeAt         DateTime        // Computed: endedAt + 7 days
+  purgedAt        DateTime?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  callSession     CallSession     @relation(fields: [callSessionId], references: [id], onDelete: Cascade)
+}

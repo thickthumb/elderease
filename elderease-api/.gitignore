@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+coverage/
+
+# Env
+.env
+.env.local
+.env.*.local
+
+# Firebase service account (never commit secrets)
+firebase-service-account.json
+
+# Logs
+*.log
+npm-debug.log*
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+
+# Prisma
+prisma/dev.db
+
+# Test
+/test/jest-e2e.json.bak
